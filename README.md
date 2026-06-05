@@ -1,7 +1,7 @@
-# Artifact: Timed Security Protocol Networks with Asynchronous Channel Refinement
+# Artifact: Split-Step Channel Models for Timed Security Protocols: Verification Precision and Cost at Scale
 
-**Paper:** *Timed Security Protocol Networks with Asynchronous Channel Refinement*
-**Venue:** CONCUR 2026
+**Paper:** *Split-Step Channel Models for Timed Security Protocols: Verification Precision and Cost at Scale*
+**Venue:** MASCOTS 2026
 **Author:** Agnieszka M. Zbrzezny
 
 ---
