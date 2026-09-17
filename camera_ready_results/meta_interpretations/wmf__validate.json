@@ -1,0 +1,29 @@
+{
+  "proto_id": "wmf",
+  "source": "REPO_ROOT/benchmarks/wmf/wmf_attacks.json",
+  "mirek_mode": true,
+  "session_vars": [],
+  "ticket_vars": [
+    "Ta",
+    "Ts"
+  ],
+  "counts": {
+    "nonce_stale": 0,
+    "nonce_clock": 0,
+    "unknown_stale": 0,
+    "duplicate_override": 0,
+    "excluded_run": 1,
+    "total_overrides": 16,
+    "issues_kept": 1
+  },
+  "issues": [
+    {
+      "run": "",
+      "name": "mismatch_S_to_I_then_reply",
+      "sid": null,
+      "field": "run",
+      "kind": "excluded_run",
+      "atom": "ambiguous corpus entry: two overrides target the same sid=1, step=2; excluded rather than silently selecting one interpretation"
+    }
+  ]
+}

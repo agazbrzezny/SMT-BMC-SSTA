@@ -1,0 +1,20 @@
+{
+  "proto_id": "nssk",
+  "source": "REPO_ROOT/benchmarks/nssk/nssk.json",
+  "mirek_mode": true,
+  "session_vars": [],
+  "ticket_vars": [
+    "Ta",
+    "Tb"
+  ],
+  "counts": {
+    "nonce_stale": 0,
+    "nonce_clock": 0,
+    "unknown_stale": 0,
+    "duplicate_override": 0,
+    "excluded_run": 0,
+    "total_overrides": 28,
+    "issues_kept": 0
+  },
+  "issues": []
+}

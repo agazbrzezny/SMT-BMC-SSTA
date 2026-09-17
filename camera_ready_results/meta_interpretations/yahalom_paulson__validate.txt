@@ -1,0 +1,8 @@
+protocol=yahalom_paulson
+source=REPO_ROOT/benchmarks/yahalom_paulson/yahalom_paulson_timed_attacks.json
+mirek_mode=True
+session_vars=[]
+ticket_vars=['Ta', 'Tb']
+counts={"nonce_stale": 0, "nonce_clock": 0, "unknown_stale": 0, "duplicate_override": 0, "excluded_run": 0, "total_overrides": 26, "issues_kept": 0}
+
+OK: no issues found

@@ -114,7 +114,9 @@
           "edge": "I->B",
           "L": "<KBI,Ts#1|A|KAB#1>"
         }
-      ]
+      ],
+      "enabled": false,
+      "exclude_reason": "ambiguous corpus entry: two overrides target the same sid=1, step=2; excluded rather than silently selecting one interpretation"
     },
     {
       "name": "typeflaw_Ta_is_A",

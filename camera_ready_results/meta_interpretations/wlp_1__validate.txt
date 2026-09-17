@@ -1,0 +1,8 @@
+protocol=wlp_1
+source=REPO_ROOT/benchmarks/wlp_1/wlp_pi1_imed_attacks.json
+mirek_mode=True
+session_vars=[]
+ticket_vars=['Tb', 'TbI']
+counts={"nonce_stale": 0, "nonce_clock": 0, "unknown_stale": 0, "duplicate_override": 0, "excluded_run": 0, "total_overrides": 23, "issues_kept": 0}
+
+OK: no issues found

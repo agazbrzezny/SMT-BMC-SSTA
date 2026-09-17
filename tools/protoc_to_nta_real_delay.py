@@ -865,9 +865,15 @@ def emit_network(
         next_automaton += 1
         dclk = clk(run_idx)
 
-        out.append(f"# Automaton #{aid} — automat wykonaniowy dla {r.name}")
-        out.append(f"#   Model opóźnień: {delay_model}")
+        out.append(f"# Automaton #{aid} — execution automaton for {r.name}")
+        out.append(f"#   Delay model: {delay_model}")
         if delay_model == "intransit":
+            # Machine-readable target metadata consumed by gen_ef_formulas.py.
+            # The successful completion of a split-step run is post(rho_m)=2m;
+            # failure locations are diagnostics and MUST NOT be used as the
+            # protocol-success reachability target.
+            failure_locs = ",".join(str(2 * m + j) for j in range(1, m + 1))
+            out.append(f"# meta exec_target automaton={aid} success_loc={2 * m} failure_locs={failure_locs}")
             out.append(f"#   Struktura lokacji (m={m} kroków):")
             out.append(f"#     pre(rho_i)     = 2*(i-1)  dla i=1..{m}")
             out.append(f"#     transit(rho_i) = 2*(i-1)+1")
@@ -887,6 +893,7 @@ def emit_network(
                     for lab in branch_extra.get(send_label_of[st.label], []):
                         out.append(f"#     {lab} -> {label_info.get(lab, '')}")
                 out.append(f"#     {st.label} -> {label_info.get(st.label, '')}")
+                out.append(f"#     {fail_label_of[st.label]} -> {label_info.get(fail_label_of[st.label], '')}")
             else:
                 out.append(f"#     {st.label} -> {label_info.get(st.label, '')}")
                 for lab in branch_extra.get(st.label, []):

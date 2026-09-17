@@ -8,11 +8,10 @@ Directory layout created under experiments/<EXP>/:
   meta/protocols.json
   meta/variants/<proto>.jsonl
   build/protoc/<proto>/<variant>.protoc
-  build/nta/<proto>/<variant>.nta
-  build/tis/<proto>/<variant>.tis
-  build/formulas/<proto>/<variant>/all_form.efo
-  build/formulas/<proto>/<variant>/per_attack/<attack>.efo
-  runs/<engine>/<proto>/<variant>/<attack>/...
+  build/nta/<mode>/<proto>/<variant>.nta
+  build/formulas/<mode>/<proto>/<variant>/all_form.efo
+  build/formulas/<mode>/<proto>/<variant>/per_attack/<attack>.efo
+  runs/<engine>/<mode>/<proto>/<variant>/<attack>/...
   results/raw.jsonl
   results/summary_security.csv
   results/summary_perf.csv
@@ -136,7 +135,9 @@ def load_runs(json_path: Path) -> List[Dict[str, Any]]:
     runs = obj.get("runs")
     if not isinstance(runs, list):
         raise ValueError(f"JSON {json_path} has no 'runs' list")
-    return runs
+    # Disabled scenarios remain in the corpus file for provenance, but are
+    # excluded from generation and counted by the validator.
+    return [r for r in runs if not (isinstance(r, dict) and r.get("enabled") is False)]
 
 
 def max_sid_from_runs(runs: List[Dict[str, Any]]) -> int:
@@ -465,6 +466,8 @@ def validate_interpretations(exp_root: Path, p: ProtocolMeta, cfg: Dict[str, Any
         "nonce_stale": 0,
         "nonce_clock": 0,
         "unknown_stale": 0,
+        "duplicate_override": 0,
+        "excluded_run": 0,
         "total_overrides": 0,
         "issues_kept": 0,
     }
@@ -491,13 +494,42 @@ def validate_interpretations(exp_root: Path, p: ProtocolMeta, cfg: Dict[str, Any
             run_id = str(r.get("id", ""))
             run_name = str(r.get("name", ""))
             sid = r.get("sid")
+            if r.get("enabled") is False:
+                counts["excluded_run"] += 1
+                if len(issues) < 200:
+                    issues.append({
+                        "run": run_id,
+                        "name": run_name,
+                        "sid": sid,
+                        "field": "run",
+                        "kind": "excluded_run",
+                        "atom": str(r.get("exclude_reason", "disabled by corpus validation")),
+                    })
+                    counts["issues_kept"] = len(issues)
+                continue
             ovs = r.get("overrides") or []
             if not isinstance(ovs, list):
                 continue
+            seen_override_keys: Set[Tuple[int, int]] = set()
             for ov in ovs:
                 if not isinstance(ov, dict):
                     continue
                 counts["total_overrides"] += 1
+
+                ov_sid = int(ov.get("sid", sid if sid is not None else 1))
+                ov_step = int(ov.get("step", 1))
+                ov_key = (ov_sid, ov_step)
+                if ov_key in seen_override_keys:
+                    add_issue(
+                        run_id=run_id,
+                        run_name=run_name,
+                        sid=ov_sid,
+                        field="override",
+                        atom=f"sid={ov_sid},step={ov_step}",
+                        kind="duplicate_override",
+                    )
+                else:
+                    seen_override_keys.add(ov_key)
 
                 # tc_extra: comma-separated atoms, may include stale(...)
                 tc_extra = ov.get("tc_extra")
@@ -542,7 +574,7 @@ def validate_interpretations(exp_root: Path, p: ProtocolMeta, cfg: Dict[str, Any
     lines.append(f"session_vars={sorted(session_set)}")
     lines.append(f"ticket_vars={sorted(ticket_set)}")
     lines.append("counts=" + json.dumps(counts, ensure_ascii=False))
-    if counts["nonce_stale"] or counts["nonce_clock"] or counts["unknown_stale"]:
+    if counts["nonce_stale"] or counts["nonce_clock"] or counts["unknown_stale"] or counts["duplicate_override"] or counts["excluded_run"]:
         lines.append("\nexamples (up to 200):")
         for it in issues:
             lines.append(
@@ -634,12 +666,16 @@ def split_efo(all_efo: Path, out_dir: Path) -> int:
         m_name = NAME_RE.search(l2)
         m_p = re.search(r"EF\(([^)]+)\)", l1)
         m_sid = SID_RE.search(l2)
+        m_run = re.search(r"\brun=(r\d+)\b", l2)
 
         attack = m_name.group(1) if m_name else (m_p.group(1) if m_p else f"formula_{i//2}")
-        pterm = m_p.group(1) if m_p else f"p{i//2}"
         sid = m_sid.group(1) if m_sid else "x"
+        run_id = m_run.group(1) if m_run else f"r{i//2 + 1}"
 
-        fname = safe_id(f"{attack}_sid{sid}_{pterm}") + ".efo"
+        # IMPORTANT: filename must be stable across legacy and SSTA.  The
+        # valuation atom (pX) differs between the two NTA encodings, so using
+        # it in the filename prevents exact matched-pair joins.
+        fname = safe_id(f"{attack}_sid{sid}_{run_id}") + ".efo"
         (out_dir / fname).write_text(l1 + "\n" + l2 + "\n", encoding="utf-8")
         written += 1
 
@@ -751,11 +787,17 @@ def default_config() -> Dict[str, Any]:
         # Validate interpretations and write per-protocol reports under meta/interpretations/.
         "validate_interpretations": True,
         # If True, abort when Mirek-mode violations are found (instead of sanitizing).
-        "validation_strict": False,
+        "validation_strict": True,
         # Protocol-specific override: variables listed here are treated as timed even if they
         # start with N and would normally be classified as session vars in Mirek-mode.
         # Example: {"andrew_secure_rpc_timed": ["NbP"]}.
-        "timed_session_vars": {},
+        "timed_session_vars": {
+            # The Andrew benchmark files explicitly define NbP freshness/lifetime
+            # scenarios; keep that guard instead of Mirek-mode sanitising it away.
+            "andrew": ["NbP"],
+            "andrew_BAN": ["NbP"],
+            "andrew_lowe": ["NbP"],
+        },
         # Protocols listed here always rebuild artifacts and rerun cases, regardless of skip_existing.
         "force_refresh_protocols": [],
     }
@@ -1007,49 +1049,66 @@ def load_variants(exp_root: Path, proto_id: str) -> List[Variant]:
 # Build artifacts
 # -------------------------
 
-def build_variant(repo_root: Path, exp_root: Path, p: ProtocolMeta, v: Variant, cfg: Dict[str, Any], verbose: bool = True) -> None:
+def build_variant(
+    repo_root: Path,
+    exp_root: Path,
+    p: ProtocolMeta,
+    v: Variant,
+    cfg: Dict[str, Any],
+    *,
+    mode: str,
+    verbose: bool = True,
+) -> None:
+    """Build one protocol variant for one delay semantics.
+
+    The `.protoc` input is shared by both modes. NTA models and formulas are
+    mode-specific so that legacy and SSTA cases can be paired exactly.
+    """
+    if mode not in {"legacy", "intransit"}:
+        raise ValueError(f"Unknown delay mode: {mode}")
+
     tools = repo_root / "tools"
 
     protoc_dir = exp_root / "build" / "protoc" / p.proto_id
-    nta_dir = exp_root / "build" / "nta" / p.proto_id
-    tis_dir = exp_root / "build" / "tis" / p.proto_id
-    form_dir = exp_root / "build" / "formulas" / p.proto_id / v.variant_id
+    nta_dir = exp_root / "build" / "nta" / mode / p.proto_id
+    form_dir = exp_root / "build" / "formulas" / mode / p.proto_id / v.variant_id
     per_attack_dir = form_dir / "per_attack"
 
     protoc_dir.mkdir(parents=True, exist_ok=True)
     nta_dir.mkdir(parents=True, exist_ok=True)
-    tis_dir.mkdir(parents=True, exist_ok=True)
     form_dir.mkdir(parents=True, exist_ok=True)
 
     protoc_path = protoc_dir / f"{v.variant_id}.protoc"
     nta_path = nta_dir / f"{v.variant_id}.nta"
-    tis_path = tis_dir / f"{v.variant_id}.tis"
     all_efo = form_dir / "all_form.efo"
 
     skip_existing = bool(cfg.get("skip_existing", True)) and (not force_refresh_for_protocol(cfg, p.proto_id))
     eff_session_vars, eff_ticket_vars = effective_var_sets(p, cfg)
     eff_lifetimes = effective_lifetimes_for_variant(p, v, cfg)
 
-    # 1) protoc
+    # 1) Shared protoc
     if (not skip_existing) or (not protoc_path.exists()):
-        progress(f"[{p.proto_id}/{v.variant_id}] build: PROTOC (ab_to_protoc_fixed)", cfg)
+        progress(f"[{p.proto_id}/{v.variant_id}] build: PROTOC", cfg)
 
         if not p.ab_file or not p.interpretations:
             raise RuntimeError(f"Missing ab/interpretations for {p.proto_id}")
 
-        # Interpretations validation (once per protocol, cached by mtime).
         if bool(cfg.get("validate_interpretations", True)):
             rep = validate_interpretations(exp_root, p, cfg)
+            cnt = rep.get("counts", {}) if isinstance(rep, dict) else {}
+            if cnt.get("duplicate_override", 0):
+                raise RuntimeError(
+                    f"Ambiguous model for {p.proto_id}: duplicate (sid, step) overrides "
+                    f"(see meta/interpretations/{p.proto_id}__validate.txt)."
+                )
             if bool(cfg.get("validation_strict", False)) and bool(cfg.get("mirek_mode", True)):
-                cnt = rep.get("counts", {}) if isinstance(rep, dict) else {}
-                if (cnt.get("nonce_stale", 0) or cnt.get("nonce_clock", 0) or cnt.get("unknown_stale", 0)):
+                if cnt.get("nonce_stale", 0) or cnt.get("nonce_clock", 0) or cnt.get("unknown_stale", 0) or cnt.get("duplicate_override", 0):
                     raise RuntimeError(
-                        f"Interpretations violate Mirek-mode for {p.proto_id} (see meta/interpretations/{p.proto_id}__validate.txt). "
-                        f"Set validation_strict: false to auto-sanitize, or fix the interpretations JSON."
+                        f"Interpretations violate Mirek-mode for {p.proto_id} "
+                        f"(see meta/interpretations/{p.proto_id}__validate.txt)."
                     )
 
         interp_path = ensure_mirek_interpretations(exp_root, p, cfg)
-
         cmd = [
             sys.executable,
             str(tools / "ab_to_protoc_fixed.py"),
@@ -1064,17 +1123,14 @@ def build_variant(repo_root: Path, exp_root: Path, p: ProtocolMeta, v: Variant, 
             str(protoc_path),
         ]
         if eff_session_vars:
-            # Instantiate nonce/session vars per sid (e.g., NbP -> NbP#sid), excluding
-            # protocol-specific timed-session overrides such as Andrew's NbP.
             cmd += ["--session-vars", ";".join(eff_session_vars)]
         if eff_ticket_vars:
             cmd += ["--ticket-lifetimes", lifetimes_to_arg(eff_lifetimes)]
         run_cmd(cmd, verbose=verbose)
 
-    # 2) nta
+    # 2) Mode-specific NTA
     if (not skip_existing) or (not nta_path.exists()):
-        progress(f"[{p.proto_id}/{v.variant_id}] build: NTA (protoc_to_nta_real_delay)", cfg)
-
+        progress(f"[{mode}] {p.proto_id}/{v.variant_id}: build NTA", cfg)
         cmd = [
             sys.executable,
             str(tools / "protoc_to_nta_real_delay.py"),
@@ -1082,15 +1138,17 @@ def build_variant(repo_root: Path, exp_root: Path, p: ProtocolMeta, v: Variant, 
             "--out",
             str(nta_path),
             "--delay-model",
-            "intransit",
-            "--delay-attack-branches",
+            mode,
         ]
+        if mode == "intransit":
+            cmd += ["--delay-attack-branches"]
         run_cmd(cmd, verbose=verbose)
 
-    # 3) formulas (.efo)
+    # 3) Mode-specific reachability formulas. gen_ef_formulas uses explicit
+    # success-target metadata for SSTA, so Fail(rho_i) is never confused with
+    # successful completion.
     if (not skip_existing) or (not all_efo.exists()):
-        progress(f"[{p.proto_id}/{v.variant_id}] build: EFO formulas (gen_ef_formulas)", cfg)
-
+        progress(f"[{mode}] {p.proto_id}/{v.variant_id}: build EFO formulas", cfg)
         cmd = [
             sys.executable,
             str(tools / "gen_ef_formulas.py"),
@@ -1103,31 +1161,21 @@ def build_variant(repo_root: Path, exp_root: Path, p: ProtocolMeta, v: Variant, 
         ]
         run_cmd(cmd, verbose=verbose)
 
-    # 4) split formulas
     if (not skip_existing) or (not per_attack_dir.exists()) or (not any(per_attack_dir.glob("*.efo"))):
-        progress(f"[{p.proto_id}/{v.variant_id}] build: split formulas (per_attack)", cfg)
-
+        progress(f"[{mode}] {p.proto_id}/{v.variant_id}: split formulas", cfg)
         split_efo(all_efo, per_attack_dir)
 
-    # 5) tis
-    # Conference TA-only version: intentionally skipped.
-
-
-# -------------------------
-# Run BMC
-# -------------------------
 
 def should_skip_run(run_dir: Path) -> bool:
-    # Heuristic: if total.dat exists and has at least one measurement line, skip.
-    dats = list(run_dir.glob("*_total.dat"))
-    if not dats:
-        return False
-    try:
-        lines = read_text(dats[0]).splitlines()
-        return len([ln for ln in lines if ln.strip() and not ln.startswith("#")]) >= 2
-    except Exception:
-        return False
-
+    """Skip only a case that has an explicit completed status record."""
+    for p in run_dir.glob("*_status.json"):
+        try:
+            obj = json.loads(read_text(p))
+            if bool(obj.get("completed", False)) and obj.get("status") in {"sat", "unsat", "unknown"}:
+                return True
+        except Exception:
+            continue
+    return False
 
 
 def run_case(
@@ -1137,45 +1185,37 @@ def run_case(
     v: Variant,
     attack_efo: Path,
     engine: str,
+    mode: str,
     cfg: Dict[str, Any],
     verbose: bool = True,
 ) -> None:
     tools = repo_root / "tools"
+    if engine != "ta":
+        raise ValueError("Conference pipeline supports only the TA backend")
+    if mode not in {"legacy", "intransit"}:
+        raise ValueError(f"Unknown delay mode: {mode}")
 
-    if engine == "ta":
-        model_path = exp_root / "build" / "nta" / p.proto_id / f"{v.variant_id}.nta"
-        if not model_path.exists():
-            raise RuntimeError(f"Missing .nta for {p.proto_id}/{v.variant_id}; run build first")
-    else:
-        model_path = exp_root / "build" / "tis" / p.proto_id / f"{v.variant_id}.tis"
-        if not model_path.exists():
-            raise RuntimeError(f"Missing .tis for {p.proto_id}/{v.variant_id}; run build first")
+    model_path = exp_root / "build" / "nta" / mode / p.proto_id / f"{v.variant_id}.nta"
+    if not model_path.exists():
+        raise RuntimeError(f"Missing .nta for {mode}/{p.proto_id}/{v.variant_id}; run build first")
 
-    out_dir = exp_root / "runs" / engine / p.proto_id / v.variant_id / attack_efo.stem
+    out_dir = exp_root / "runs" / engine / mode / p.proto_id / v.variant_id / attack_efo.stem
     out_dir.mkdir(parents=True, exist_ok=True)
 
     if bool(cfg.get("skip_existing", True)) and (not force_refresh_for_protocol(cfg, p.proto_id)) and should_skip_run(out_dir):
         return
 
-    if engine == "tis":
-        smtreach = str((repo_root / str(cfg.get("smtreach_tis", "tools/smtreach4tis"))).resolve())
-        gen_wit = str((repo_root / str(cfg.get("gen_wit_tis", "tools/gen_wit_z3.py"))).resolve())
-    elif engine == "tiis":
-        smtreach = str((repo_root / str(cfg.get("smtreach_tiis", "tools/smtreach4tiis"))).resolve())
-        gen_wit = str((repo_root / str(cfg.get("gen_wit_tiis", "tools/gen_wit_z3_tiis.py"))).resolve())
-    elif engine == "ta":
-        smtreach = str((repo_root / str(cfg.get("smtreach_ta", "tools/smtreach4smta"))).resolve())
-        gen_wit = str((repo_root / str(cfg.get("gen_wit_ta", "tools/gen_wit_z3.py"))).resolve())
-    else:
-        raise ValueError(f"Unknown engine: {engine}")
+    smtreach = str((repo_root / str(cfg.get("smtreach_ta", "tools/smtreach4smta"))).resolve())
+    gen_wit = str((repo_root / str(cfg.get("gen_wit_ta", "tools/gen_wit_z3.py"))).resolve())
 
-    model_base = safe_id(f"{p.proto_id}_{v.variant_id}_{attack_efo.stem}_{engine}")
+    model_base = safe_id(f"{p.proto_id}_{v.variant_id}_{attack_efo.stem}_{engine}_{mode}")
+    tag = f"{engine}_{mode}"
 
     cmd = [
         sys.executable,
         str(tools / "run_smtreach_and_witness_fixed.py"),
         "--engine",
-        engine,
+        tag,
         "--smtreach",
         smtreach,
         "--z3",
@@ -1192,90 +1232,162 @@ def run_case(
         str(int(cfg.get("bmc_k_step", 2))),
         "--k",
         str(v.kmax),
-        ("--nta" if engine == "ta" else "--tis"),
+        "--nta",
         str(model_path),
         "--efo",
         str(attack_efo),
     ]
 
-    progress(f"[{engine}] {p.proto_id}/{v.variant_id} attack={attack_efo.stem}: start satisfiability checking (kmin={int(cfg.get('bmc_k_min',0))}, kstep={int(cfg.get('bmc_k_step',2))}, kmax={v.kmax})", cfg)
+    progress(
+        f"[{tag}] {p.proto_id}/{v.variant_id} attack={attack_efo.stem}: "
+        f"k={int(cfg.get('bmc_k_min',0))}..{v.kmax}",
+        cfg,
+    )
     run_cmd(cmd, cwd=out_dir, verbose=verbose)
 
 
-# -------------------------
-# Summarize
-# -------------------------
-
-def parse_dat_last(dat_path: Path) -> Tuple[Optional[int], Optional[float], Optional[float]]:
-    # returns (k, time_s, mem_kb)
-    lines = [ln.strip() for ln in read_text(dat_path).splitlines() if ln.strip() and not ln.startswith("#")]
-    if len(lines) < 2:
-        return None, None, None
-    last = lines[-1].split()
-    if len(last) < 3:
-        return None, None, None
+def _load_json(path: Path) -> Optional[Dict[str, Any]]:
     try:
-        return int(last[0]), float(last[1]), float(last[2])
+        obj = json.loads(read_text(path))
+        return obj if isinstance(obj, dict) else None
     except Exception:
-        return None, None, None
+        return None
+
+
+def _load_jsonl(path: Path) -> List[Dict[str, Any]]:
+    rows: List[Dict[str, Any]] = []
+    try:
+        for ln in read_text(path).splitlines():
+            if not ln.strip():
+                continue
+            obj = json.loads(ln)
+            if isinstance(obj, dict):
+                rows.append(obj)
+    except Exception:
+        return []
+    return rows
+
+
+def nta_structure_metrics(path: Path) -> Dict[str, Optional[int]]:
+    """Cheap, backend-independent structural metrics for an NTA file."""
+    if not path.exists():
+        return {
+            "nta_bytes": None,
+            "nta_clocks": None,
+            "nta_locations": None,
+            "nta_transitions": None,
+        }
+    txt = read_text(path)
+    clocks: Optional[int] = None
+    for ln in txt.splitlines():
+        ss = ln.strip()
+        if ss.startswith("clocks "):
+            try:
+                clocks = int(ss.split()[1])
+            except Exception:
+                clocks = None
+            break
+    return {
+        "nta_bytes": path.stat().st_size,
+        "nta_clocks": clocks,
+        "nta_locations": sum(1 for ln in txt.splitlines() if ln.strip().startswith("location ")),
+        "nta_transitions": sum(1 for ln in txt.splitlines() if ln.strip().startswith("transition ")),
+    }
 
 
 def summarize_runs(exp_root: Path) -> List[Dict[str, Any]]:
     records: List[Dict[str, Any]] = []
-
     runs_root = exp_root / "runs"
     if not runs_root.exists():
         return records
 
-    for engine_dir in sorted([p for p in runs_root.iterdir() if p.is_dir()]):
+    for engine_dir in sorted(p for p in runs_root.iterdir() if p.is_dir()):
         engine = engine_dir.name
-        for proto_dir in sorted([p for p in engine_dir.iterdir() if p.is_dir()]):
-            proto_id = proto_dir.name
-            for variant_dir in sorted([p for p in proto_dir.iterdir() if p.is_dir()]):
-                variant_id = variant_dir.name
-                for attack_dir in sorted([p for p in variant_dir.iterdir() if p.is_dir()]):
-                    attack = attack_dir.name
+        mode_dirs = [p for p in engine_dir.iterdir() if p.is_dir() and p.name in {"legacy", "intransit"}]
+        if not mode_dirs:
+            # Backward compatibility with pre-paired experiment layout.
+            mode_dirs = [engine_dir]
 
-                    total_dats = list(attack_dir.glob("*_total.dat"))
-                    reach_dats = list(attack_dir.glob("*_bmc.dat"))
-                    z3_dats = list(attack_dir.glob("*_z3.dat"))
+        for mode_dir in sorted(mode_dirs):
+            mode = mode_dir.name if mode_dir is not engine_dir else "intransit"
+            for proto_dir in sorted(p for p in mode_dir.iterdir() if p.is_dir()):
+                proto_id = proto_dir.name
+                for variant_dir in sorted(p for p in proto_dir.iterdir() if p.is_dir()):
+                    variant_id = variant_dir.name
+                    nta_path = exp_root / "build" / "nta" / mode / proto_id / f"{variant_id}.nta"
+                    struct = nta_structure_metrics(nta_path)
 
-                    if not total_dats:
-                        continue
+                    for attack_dir in sorted(p for p in variant_dir.iterdir() if p.is_dir()):
+                        attack = attack_dir.name
+                        status_files = sorted(attack_dir.glob("*_status.json"))
+                        metrics_files = sorted(attack_dir.glob("*_metrics.jsonl"))
 
-                    total_dat = total_dats[0]
-                    k, t, m = parse_dat_last(total_dat)
+                        if status_files:
+                            st = _load_json(status_files[0]) or {}
+                            status = str(st.get("status", "error"))
+                            k_last = st.get("sat_k") if status == "sat" else st.get("last_k")
+                        else:
+                            # Old-layout fallback. Do not infer UNKNOWN/ERROR as UNSAT
+                            # when an explicit status record is unavailable.
+                            status = "sat" if any(attack_dir.glob("*.wit")) else "legacy-no-status"
+                            k_last = None
 
-                    # status
-                    sat = any(attack_dir.glob("*.wit"))
-                    status = "sat" if sat else "unsat"
+                        metrics: List[Dict[str, Any]] = _load_jsonl(metrics_files[0]) if metrics_files else []
+                        checked = [m for m in metrics if m.get("status") not in {"no_smt", "encoder_error"}]
+                        if checked:
+                            wall_total = sum(float(m.get("total_wall_s", 0.0) or 0.0) for m in checked)
+                            cpu_total = sum(float(m.get("total_cpu_s", 0.0) or 0.0) for m in checked)
+                            wall_reach = sum(float(m.get("encoder_wall_s", 0.0) or 0.0) for m in checked)
+                            cpu_reach = sum(float(m.get("encoder_cpu_s", 0.0) or 0.0) for m in checked)
+                            wall_z3 = sum(float(m.get("solver_wall_s", 0.0) or 0.0) for m in checked)
+                            cpu_z3 = sum(float(m.get("solver_cpu_s", 0.0) or 0.0) for m in checked)
+                            rss_peak = max(float(m.get("peak_rss_kb", 0.0) or 0.0) for m in checked)
+                            rss_reach = max(float(m.get("encoder_peak_rss_kb", 0.0) or 0.0) for m in checked)
+                            rss_z3 = max(float(m.get("solver_peak_rss_kb", 0.0) or 0.0) for m in checked)
+                            smt_bytes_max = max(int(m.get("smt_bytes", 0) or 0) for m in checked)
+                        else:
+                            wall_total = cpu_total = wall_reach = cpu_reach = wall_z3 = cpu_z3 = None
+                            rss_peak = rss_reach = rss_z3 = None
+                            smt_bytes_max = None
 
-                    kr, tr, mr = (None, None, None)
-                    kz, tz, mz = (None, None, None)
-                    if reach_dats:
-                        kr, tr, mr = parse_dat_last(reach_dats[0])
-                    if z3_dats:
-                        kz, tz, mz = parse_dat_last(z3_dats[0])
-
-                    records.append(
-                        {
-                            "engine": engine,
-                            "protocol": proto_id,
-                            "variant": variant_id,
-                            "attack": attack,
-                            "status": status,
-                            "k_last": k,
-                            "time_total_s": t,
-                            "mem_total_kb": m,
-                            "time_reach_s": tr,
-                            "mem_reach_kb": mr,
-                            "time_z3_s": tz,
-                            "mem_z3_kb": mz,
-                            "run_dir": str(attack_dir),
-                        }
-                    )
-
+                        records.append(
+                            {
+                                "engine": engine,
+                                "mode": mode,
+                                "protocol": proto_id,
+                                "variant": variant_id,
+                                "attack": attack,
+                                "status": status,
+                                "k_last": k_last,
+                                # Compatibility alias used by existing table code.
+                                "time_total_s": wall_total,
+                                "wall_total_s": wall_total,
+                                "cpu_total_s": cpu_total,
+                                "mem_total_kb": rss_peak,
+                                "peak_rss_kb": rss_peak,
+                                "time_reach_s": wall_reach,
+                                "cpu_reach_s": cpu_reach,
+                                "mem_reach_kb": rss_reach,
+                                "time_z3_s": wall_z3,
+                                "cpu_z3_s": cpu_z3,
+                                "mem_z3_kb": rss_z3,
+                                "smt_bytes_max": smt_bytes_max,
+                                **struct,
+                                "run_dir": str(attack_dir),
+                            }
+                        )
     return records
+
+
+def _ratio(num: Any, den: Any) -> Optional[float]:
+    try:
+        a = float(num)
+        b = float(den)
+        if b <= 0.0:
+            return None
+        return a / b
+    except Exception:
+        return None
 
 
 def write_results(exp_root: Path, records: List[Dict[str, Any]]) -> None:
@@ -1287,54 +1399,133 @@ def write_results(exp_root: Path, records: List[Dict[str, Any]]) -> None:
         for r in records:
             f.write(json.dumps(r, ensure_ascii=False) + "\n")
 
-    # summary_security.csv: per protocol x engine x variant: any_sat + count_sat
     sec_path = results_dir / "summary_security.csv"
-    key = lambda r: (r["engine"], r["protocol"], r["variant"])
-    agg: Dict[Tuple[str, str, str], Dict[str, Any]] = {}
+    key = lambda r: (r["engine"], r["mode"], r["protocol"], r["variant"])
+    agg: Dict[Tuple[str, str, str, str], Dict[str, Any]] = {}
     for r in records:
         k0 = key(r)
         a = agg.setdefault(
             k0,
             {
                 "engine": r["engine"],
+                "mode": r["mode"],
                 "protocol": r["protocol"],
                 "variant": r["variant"],
                 "attacks_total": 0,
                 "attacks_sat": 0,
-                "any_sat": 0,
+                "attacks_unsat": 0,
+                "attacks_unknown": 0,
+                "attacks_error": 0,
             },
         )
         a["attacks_total"] += 1
-        if r["status"] == "sat":
+        st = r["status"]
+        if st == "sat":
             a["attacks_sat"] += 1
-            a["any_sat"] = 1
+        elif st == "unsat":
+            a["attacks_unsat"] += 1
+        elif st == "unknown":
+            a["attacks_unknown"] += 1
+        else:
+            a["attacks_error"] += 1
 
+    sec_fields = [
+        "engine", "mode", "protocol", "variant", "attacks_total",
+        "attacks_sat", "attacks_unsat", "attacks_unknown", "attacks_error",
+    ]
     with sec_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=["engine", "protocol", "variant", "attacks_total", "attacks_sat", "any_sat"])
+        w = csv.DictWriter(f, fieldnames=sec_fields)
         w.writeheader()
         for _, row in sorted(agg.items()):
             w.writerow(row)
 
-    # summary_perf.csv: per engine: median-ish not computed; provide per-case values for pivot
     perf_path = results_dir / "summary_perf.csv"
-    fields = ["engine", "protocol", "variant", "attack", "status", "k_last", "time_total_s", "mem_total_kb", "time_reach_s", "time_z3_s"]
+    perf_fields = [
+        "engine", "mode", "protocol", "variant", "attack", "status", "k_last",
+        "time_total_s", "wall_total_s", "cpu_total_s", "mem_total_kb", "peak_rss_kb",
+        "time_reach_s", "cpu_reach_s", "mem_reach_kb",
+        "time_z3_s", "cpu_z3_s", "mem_z3_kb", "smt_bytes_max",
+        "nta_bytes", "nta_clocks", "nta_locations", "nta_transitions",
+    ]
     with perf_path.open("w", newline="", encoding="utf-8") as f:
-        w = csv.DictWriter(f, fieldnames=fields)
+        w = csv.DictWriter(f, fieldnames=perf_fields)
         w.writeheader()
         for r in records:
-            w.writerow({k: r.get(k) for k in fields})
+            w.writerow({k: r.get(k) for k in perf_fields})
+
+    # Exact matched-pair table for MASCOTS analysis.
+    by_key: Dict[Tuple[str, str, str, str], Dict[str, Dict[str, Any]]] = {}
+    for r in records:
+        k0 = (r["engine"], r["protocol"], r["variant"], r["attack"])
+        by_key.setdefault(k0, {})[r["mode"]] = r
+
+    paired_rows: List[Dict[str, Any]] = []
+    for (engine, proto, variant, attack), modes in sorted(by_key.items()):
+        if "legacy" not in modes or "intransit" not in modes:
+            continue
+        le = modes["legacy"]
+        ss = modes["intransit"]
+        ls, ss_s = le["status"], ss["status"]
+        if ls == "sat" and ss_s == "unsat":
+            cls = "synchrony-spurious"
+        elif ls == "sat" and ss_s == "sat":
+            cls = "preserved-sat"
+        elif ls == "unsat" and ss_s == "unsat":
+            cls = "preserved-unsat"
+        elif ls == "unsat" and ss_s == "sat":
+            cls = "ssta-only-sat"
+        else:
+            cls = "non-comparable"
+
+        paired_rows.append(
+            {
+                "engine": engine,
+                "protocol": proto,
+                "variant": variant,
+                "attack": attack,
+                "legacy_status": ls,
+                "ssta_status": ss_s,
+                "classification": cls,
+                "legacy_wall_s": le.get("wall_total_s"),
+                "ssta_wall_s": ss.get("wall_total_s"),
+                "wall_ratio_ssta_over_legacy": _ratio(ss.get("wall_total_s"), le.get("wall_total_s")),
+                "legacy_peak_rss_kb": le.get("peak_rss_kb"),
+                "ssta_peak_rss_kb": ss.get("peak_rss_kb"),
+                "rss_ratio_ssta_over_legacy": _ratio(ss.get("peak_rss_kb"), le.get("peak_rss_kb")),
+                "legacy_smt_bytes": le.get("smt_bytes_max"),
+                "ssta_smt_bytes": ss.get("smt_bytes_max"),
+                "smt_size_ratio_ssta_over_legacy": _ratio(ss.get("smt_bytes_max"), le.get("smt_bytes_max")),
+                "legacy_clocks": le.get("nta_clocks"),
+                "ssta_clocks": ss.get("nta_clocks"),
+                "legacy_locations": le.get("nta_locations"),
+                "ssta_locations": ss.get("nta_locations"),
+                "legacy_transitions": le.get("nta_transitions"),
+                "ssta_transitions": ss.get("nta_transitions"),
+            }
+        )
+
+    paired_path = results_dir / "summary_paired.csv"
+    paired_fields = [
+        "engine", "protocol", "variant", "attack", "legacy_status", "ssta_status", "classification",
+        "legacy_wall_s", "ssta_wall_s", "wall_ratio_ssta_over_legacy",
+        "legacy_peak_rss_kb", "ssta_peak_rss_kb", "rss_ratio_ssta_over_legacy",
+        "legacy_smt_bytes", "ssta_smt_bytes", "smt_size_ratio_ssta_over_legacy",
+        "legacy_clocks", "ssta_clocks", "legacy_locations", "ssta_locations",
+        "legacy_transitions", "ssta_transitions",
+    ]
+    with paired_path.open("w", newline="", encoding="utf-8") as f:
+        w = csv.DictWriter(f, fieldnames=paired_fields)
+        w.writeheader()
+        for row in paired_rows:
+            w.writerow(row)
 
 
 # -------------------------
 # CLI
 # -------------------------
 
-def expand_engines(arg: str) -> List[str]:
-    if arg == "both":
-        return ["tis", "tiis"]
-    if arg == "all":
-        return ["tis", "tiis", "ta"]
-    return [arg]
+def expand_modes(arg: str) -> List[str]:
+    return ["legacy", "intransit"] if arg == "both" else [arg]
 
 
 def main() -> int:
@@ -1355,28 +1546,31 @@ def main() -> int:
     p_var.add_argument("--exp", required=True)
     p_var.add_argument("--protocol", default=None, help="Only this protocol id")
 
-    p_build = sub.add_parser("build", help="Build protoc/nta/tis/formulas for variants")
+    p_build = sub.add_parser("build", help="Build paired legacy/SSTA NTA models and formulas")
     p_build.add_argument("--exp", required=True)
     p_build.add_argument("--protocol", default=None)
     p_build.add_argument("--variant", default=None)
-    p_build.add_argument("--limit", type=int, default=0, help="Stop after N variants (debug)")
+    p_build.add_argument("--mode", choices=["legacy", "intransit", "both"], default="both")
+    p_build.add_argument("--limit", type=int, default=0, help="Stop after N protocol-variant-mode builds (debug)")
     p_build.add_argument("--quiet", action="store_true")
 
-    p_run = sub.add_parser("run", help="Run SMT-BMC for all (variant,attack,engine)")
+    p_run = sub.add_parser("run", help="Run paired SMT-BMC cases")
     p_run.add_argument("--exp", required=True)
     p_run.add_argument("--engine", choices=["ta"], default="ta")
+    p_run.add_argument("--mode", choices=["legacy", "intransit", "both"], default="both")
     p_run.add_argument("--protocol", default=None)
     p_run.add_argument("--variant", default=None)
     p_run.add_argument("--attack", default=None, help="Attack name (stem) filter")
     p_run.add_argument("--jobs", type=int, default=1)
     p_run.add_argument("--quiet", action="store_true")
 
-    p_sum = sub.add_parser("summarize", help="Parse runs/* into results/*.csv and results/raw.jsonl")
+    p_sum = sub.add_parser("summarize", help="Parse runs into per-case and paired CSV summaries")
     p_sum.add_argument("--exp", required=True)
 
-    p_all = sub.add_parser("all", help="discover + gen-variants + build + run + summarize")
+    p_all = sub.add_parser("all", help="discover + gen-variants + paired build + paired run + summarize")
     p_all.add_argument("--exp", required=True)
     p_all.add_argument("--engine", choices=["ta"], default="ta")
+    p_all.add_argument("--mode", choices=["legacy", "intransit", "both"], default="both")
     p_all.add_argument("--protocol", default=None, help="Only this protocol id")
     p_all.add_argument("--variant", default=None, help="Only this variant id")
     p_all.add_argument("--attack", default=None, help="Attack name (stem) filter")
@@ -1403,7 +1597,7 @@ def main() -> int:
                 continue
             rep = validate_interpretations(exp_root, p, cfg)
             cnt = rep.get("counts", {}) if isinstance(rep, dict) else {}
-            viol = bool(cnt.get("nonce_stale", 0) or cnt.get("nonce_clock", 0) or cnt.get("unknown_stale", 0))
+            viol = bool(cnt.get("nonce_stale", 0) or cnt.get("nonce_clock", 0) or cnt.get("unknown_stale", 0) or cnt.get("duplicate_override", 0))
             any_viol = any_viol or viol
             status = "VIOLATIONS" if viol else "OK"
             print(f"{p.proto_id}: {status} (see meta/interpretations/{p.proto_id}__validate.txt)")
@@ -1423,6 +1617,7 @@ def main() -> int:
 
     if args.cmd == "build":
         protos = load_protocols_meta(exp_root)
+        modes = expand_modes(args.mode)
         count = 0
         verbose = not args.quiet
         for p in protos:
@@ -1435,17 +1630,18 @@ def main() -> int:
                 if not p.ab_file or not p.interpretations:
                     print(f"SKIP {p.proto_id}: missing .ab or interpretations json", file=sys.stderr)
                     continue
-                build_variant(repo_root, exp_root, p, v, cfg, verbose=verbose)
-                count += 1
-                if args.limit and count >= args.limit:
-                    print(f"Stopped after --limit={args.limit}")
-                    return 0
-        print(f"DONE build: {count} variants")
+                for mode in modes:
+                    build_variant(repo_root, exp_root, p, v, cfg, mode=mode, verbose=verbose)
+                    count += 1
+                    if args.limit and count >= args.limit:
+                        print(f"Stopped after --limit={args.limit}")
+                        return 0
+        print(f"DONE build: {count} protocol-variant-mode builds")
         return 0
 
     if args.cmd == "run":
         protos = load_protocols_meta(exp_root)
-        engines = expand_engines(args.engine)
+        modes = expand_modes(args.mode)
         jobs = max(1, int(args.jobs))
         verbose = not args.quiet
 
@@ -1457,24 +1653,24 @@ def main() -> int:
             for v in vs:
                 if args.variant and v.variant_id != args.variant:
                     continue
-                per_attack_dir = exp_root / "build" / "formulas" / p.proto_id / v.variant_id / "per_attack"
-                nta_path = exp_root / "build" / "nta" / p.proto_id / f"{v.variant_id}.nta"
-                if not nta_path.exists() or not per_attack_dir.exists():
-                    print(f"SKIP {p.proto_id}/{v.variant_id}: missing build artifacts", file=sys.stderr)
-                    continue
-                for efo in sorted(per_attack_dir.glob("*.efo")):
-                    if args.attack and efo.stem != args.attack:
+                for mode in modes:
+                    per_attack_dir = exp_root / "build" / "formulas" / mode / p.proto_id / v.variant_id / "per_attack"
+                    nta_path = exp_root / "build" / "nta" / mode / p.proto_id / f"{v.variant_id}.nta"
+                    if not nta_path.exists() or not per_attack_dir.exists():
+                        print(f"SKIP {mode}/{p.proto_id}/{v.variant_id}: missing build artifacts", file=sys.stderr)
                         continue
-                    for eng in engines:
-                        tasks.append((p, v, efo, eng))
+                    for efo in sorted(per_attack_dir.glob("*.efo")):
+                        if args.attack and efo.stem != args.attack:
+                            continue
+                        tasks.append((p, v, efo, args.engine, mode))
 
         if not tasks:
             print("No tasks to run.")
             return 0
 
         def _one(tup):
-            p, v, efo, eng = tup
-            run_case(repo_root, exp_root, p, v, efo, eng, cfg, verbose=verbose)
+            p, v, efo, eng, mode = tup
+            run_case(repo_root, exp_root, p, v, efo, eng, mode, cfg, verbose=verbose)
 
         if jobs == 1:
             for t in tasks:
@@ -1496,15 +1692,15 @@ def main() -> int:
         return 0
 
     if args.cmd == "all":
-        # discover
+        modes = expand_modes(args.mode)
         protos = discover_protocols(repo_root)
         write_protocols_meta(exp_root, protos)
         selected_protos = [p for p in protos if (not args.protocol or p.proto_id == args.protocol)]
-        # variants
+
         for p in selected_protos:
             vs = gen_variants_for_protocol(p, cfg)
             write_variants(exp_root, p.proto_id, vs)
-        # build
+
         for p in selected_protos:
             vs = load_variants(exp_root, p.proto_id)
             for v in vs:
@@ -1512,28 +1708,31 @@ def main() -> int:
                     continue
                 if not p.ab_file or not p.interpretations:
                     continue
-                build_variant(repo_root, exp_root, p, v, cfg, verbose=False)
-        # run
-        engines = expand_engines(args.engine)
+                for mode in modes:
+                    build_variant(repo_root, exp_root, p, v, cfg, mode=mode, verbose=False)
+
         tasks = []
         for p in selected_protos:
             vs = load_variants(exp_root, p.proto_id)
             for v in vs:
                 if args.variant and v.variant_id != args.variant:
                     continue
-                per_attack_dir = exp_root / "build" / "formulas" / p.proto_id / v.variant_id / "per_attack"
-                nta_path = exp_root / "build" / "nta" / p.proto_id / f"{v.variant_id}.nta"
-                if not nta_path.exists() or not per_attack_dir.exists():
-                    continue
-                for efo in sorted(per_attack_dir.glob("*.efo")):
-                    if args.attack and efo.stem != args.attack:
+                for mode in modes:
+                    per_attack_dir = exp_root / "build" / "formulas" / mode / p.proto_id / v.variant_id / "per_attack"
+                    nta_path = exp_root / "build" / "nta" / mode / p.proto_id / f"{v.variant_id}.nta"
+                    if not nta_path.exists() or not per_attack_dir.exists():
                         continue
-                    for eng in engines:
-                        tasks.append((p, v, efo, eng))
+                    for efo in sorted(per_attack_dir.glob("*.efo")):
+                        if args.attack and efo.stem != args.attack:
+                            continue
+                        tasks.append((p, v, efo, args.engine, mode))
+
         jobs = max(1, int(args.jobs))
+
         def _one(tup):
-            p, v, efo, eng = tup
-            run_case(repo_root, exp_root, p, v, efo, eng, cfg, verbose=False)
+            p, v, efo, eng, mode = tup
+            run_case(repo_root, exp_root, p, v, efo, eng, mode, cfg, verbose=False)
+
         if jobs == 1:
             for t in tasks:
                 _one(t)
@@ -1542,7 +1741,7 @@ def main() -> int:
                 futs = [ex.submit(_one, t) for t in tasks]
                 for fu in cf.as_completed(futs):
                     fu.result()
-        # summarize
+
         records = summarize_runs(exp_root)
         write_results(exp_root, records)
         print(f"DONE all: {len(records)} records")

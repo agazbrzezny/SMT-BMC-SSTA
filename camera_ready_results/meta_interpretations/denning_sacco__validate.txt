@@ -1,0 +1,8 @@
+protocol=denning_sacco
+source=REPO_ROOT/benchmarks/denning_sacco/denning_sacco_timed_attacks.json
+mirek_mode=True
+session_vars=[]
+ticket_vars=['Ts']
+counts={"nonce_stale": 0, "nonce_clock": 0, "unknown_stale": 0, "duplicate_override": 0, "excluded_run": 0, "total_overrides": 18, "issues_kept": 0}
+
+OK: no issues found

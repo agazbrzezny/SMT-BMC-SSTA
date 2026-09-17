@@ -17,7 +17,9 @@ from __future__ import annotations
 
 import argparse
 import glob
+import json
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -34,26 +36,49 @@ def _default_time_bin() -> str:
     return "/usr/bin/time"
 
 
-def _parse_time_log(path: str) -> tuple[float, float]:
+def _parse_gnu_time_log(path: str) -> tuple[float, float]:
+    """Return (rss_kb, cpu_s) from GNU time format: %M %U %S."""
     try:
         lines = Path(path).read_text(encoding="utf-8", errors="replace").splitlines()
     except Exception:
         return 0.0, 0.0
     for ln in reversed(lines):
-        ln = ln.strip()
-        if not ln:
-            continue
-        parts = ln.split()
+        parts = ln.strip().split()
         if len(parts) < 3:
             continue
         try:
-            mem_kb = float(parts[0])
-            user = float(parts[1])
-            sys_ = float(parts[2])
-            return mem_kb, (user + sys_)
+            rss_kb = float(parts[0])
+            user_s = float(parts[1])
+            sys_s = float(parts[2])
+            return rss_kb, user_s + sys_s
         except ValueError:
             continue
     return 0.0, 0.0
+
+
+def _parse_bsd_time_log(path: str) -> tuple[float, float]:
+    """Return (rss_kb, cpu_s) from macOS /usr/bin/time -l output."""
+    try:
+        text = Path(path).read_text(encoding="utf-8", errors="replace")
+    except Exception:
+        return 0.0, 0.0
+
+    cpu_s = 0.0
+    rss_kb = 0.0
+    m = re.search(r"([0-9.]+)\s+real\s+([0-9.]+)\s+user\s+([0-9.]+)\s+sys", text)
+    if m:
+        try:
+            cpu_s = float(m.group(2)) + float(m.group(3))
+        except ValueError:
+            cpu_s = 0.0
+    m = re.search(r"([0-9]+)\s+maximum resident set size", text)
+    if m:
+        try:
+            # macOS reports bytes for `time -l`.
+            rss_kb = float(m.group(1)) / 1024.0
+        except ValueError:
+            rss_kb = 0.0
+    return rss_kb, cpu_s
 
 
 def _run(cmd: list[str], cwd: str | None, capture: bool) -> tuple[int, str]:
@@ -65,25 +90,71 @@ def _run(cmd: list[str], cwd: str | None, capture: bool) -> tuple[int, str]:
     return p.returncode, ""
 
 
-def _run_timed(cmd: list[str], cwd: str, time_bin: str, log_path: str, capture: bool) -> tuple[int, str, float, float]:
+def _run_timed(
+    cmd: list[str],
+    cwd: str,
+    time_bin: str,
+    log_path: str,
+    capture: bool,
+) -> tuple[int, str, float, float, float]:
+    """Run a command and return (rc, output, wall_s, cpu_s, peak_rss_kb).
+
+    Wall time is always measured with perf_counter. Peak RSS and CPU time are
+    collected with GNU time when available and with macOS `/usr/bin/time -l`
+    otherwise. If neither path works, the function falls back to wall time and
+    reports RSS as 0 rather than fabricating a memory value.
+    """
     t0 = time.perf_counter()
-    wrapped = [time_bin, "-o", log_path, "-f", "%M %U %S"] + cmd
+
+    is_macos_bsd_time = (
+        sys.platform == "darwin"
+        and os.path.basename(time_bin) == "time"
+        and os.path.abspath(time_bin) == "/usr/bin/time"
+    )
+
     try:
+        if is_macos_bsd_time:
+            # BSD time writes metrics to stderr; keep stdout separate because
+            # smtreach may emit SMT-LIB there.
+            with open(log_path, "w", encoding="utf-8") as errf:
+                p = subprocess.run(
+                    [time_bin, "-l"] + cmd,
+                    cwd=cwd,
+                    stdout=subprocess.PIPE if capture else None,
+                    stderr=errf,
+                    text=True,
+                )
+            out = p.stdout if capture and p.stdout is not None else ""
+            wall_s = time.perf_counter() - t0
+            rss_kb, cpu_s = _parse_bsd_time_log(log_path)
+            if p.returncode != 0:
+                try:
+                    err_text = Path(log_path).read_text(encoding="utf-8", errors="replace")
+                    if err_text:
+                        out = out + ("\n" if out else "") + err_text
+                except Exception:
+                    pass
+            if cpu_s <= 0.0:
+                cpu_s = wall_s
+            return p.returncode, out, wall_s, cpu_s, rss_kb
+
+        wrapped = [time_bin, "-o", log_path, "-f", "%M %U %S"] + cmd
         rc, out = _run(wrapped, cwd=cwd, capture=capture)
-        dt_wall = time.perf_counter() - t0
-        mem_kb, cpu_s = _parse_time_log(log_path)
+        wall_s = time.perf_counter() - t0
+        rss_kb, cpu_s = _parse_gnu_time_log(log_path)
         if cpu_s <= 0.0:
-            cpu_s = dt_wall
-        return rc, out, cpu_s, mem_kb
+            cpu_s = wall_s
+        return rc, out, wall_s, cpu_s, rss_kb
     except Exception:
+        # Portable fallback. Deliberately report unknown RSS as 0.
         t1 = time.perf_counter()
         rc, out = _run(cmd, cwd=cwd, capture=capture)
-        dt = time.perf_counter() - t1
+        wall_s = time.perf_counter() - t1
         try:
             Path(log_path).write_text("", encoding="utf-8")
         except Exception:
             pass
-        return rc, out, dt, 0.0
+        return rc, out, wall_s, wall_s, 0.0
 
 
 def _strip_ext_if_present(path: str, exts: tuple[str, ...]) -> str:
@@ -145,7 +216,13 @@ def _pick_new_smt(out_dir: str, before: dict[str, float], k: int) -> str | None:
     return new_or_changed[0]
 
 
-def _status_from_z3(out: str) -> str:
+def _explicit_status_from_z3(out: str) -> str | None:
+    """Return an explicit SMT status printed by Z3, or None.
+
+    Do not infer UNSAT from a process return code. Some command-line builds /
+    wrappers use non-zero exit codes even after printing a valid SMT answer.
+    The textual SMT status is the authoritative result when present.
+    """
     first = (out.strip().splitlines()[:1] or [""])[0].strip()
     if first in {"sat", "unsat", "unknown"}:
         return first
@@ -153,7 +230,22 @@ def _status_from_z3(out: str) -> str:
         ln = ln.strip()
         if ln in {"sat", "unsat", "unknown"}:
             return ln
-    return "unknown"
+    return None
+
+
+def _status_from_z3(out: str) -> str:
+    return _explicit_status_from_z3(out) or "unknown"
+
+
+def _solver_process_failed(rc: int, out: str) -> bool:
+    """True only when the solver failed without printing an SMT status.
+
+    This deliberately accepts an explicit sat/unsat/unknown even if the
+    surrounding command returns non-zero. This occurs on some macOS/Z3
+    command-line combinations and must not turn a valid UNSAT result into an
+    experiment error.
+    """
+    return rc != 0 and _explicit_status_from_z3(out) is None
 
 
 def _safe_unlink(path: str) -> None:
@@ -242,6 +334,15 @@ def _resolve_existing_efo_path(arg_path: str) -> str:
     raise FileNotFoundError(f"Formula file not found for --efo: {arg_path}")
 
 
+def _write_json(path: str, obj: dict) -> None:
+    Path(path).write_text(json.dumps(obj, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+
+
+def _append_jsonl(path: str, obj: dict) -> None:
+    with open(path, "a", encoding="utf-8") as f:
+        f.write(json.dumps(obj, sort_keys=True) + "\n")
+
+
 def main() -> int:
     ap = argparse.ArgumentParser()
     ap.add_argument("--engine", default="tis", help="Engine tag used in output names (tis/tiis/ta).")
@@ -261,6 +362,11 @@ def main() -> int:
     ap.add_argument("--rm-smt", action="store_true", help="Deprecated: cleanup now removes SMT files by default unless --keep-temp is set.")
     ap.add_argument("--rm-reach-stdout", action="store_true", help="Deprecated: cleanup now removes reach stdout by default unless --keep-temp is set.")
     args = ap.parse_args()
+
+    if args.k_step <= 0:
+        raise SystemExit("--k-step must be positive")
+    if args.k < args.k_min:
+        raise SystemExit("--k must be >= --k-min")
 
     out_dir = os.path.abspath(args.out_dir)
     os.makedirs(out_dir, exist_ok=True)
@@ -285,11 +391,18 @@ def main() -> int:
     dat_reach = os.path.join(out_dir, f"{source_model_base}_{attack}_{tag}_bmc.dat")
     dat_z3 = os.path.join(out_dir, f"{source_model_base}_{attack}_{tag}_z3.dat")
     dat_total = os.path.join(out_dir, f"{source_model_base}_{attack}_{tag}_total.dat")
+    metrics_jsonl = os.path.join(out_dir, f"{source_model_base}_{attack}_{tag}_metrics.jsonl")
+    status_json = os.path.join(out_dir, f"{source_model_base}_{attack}_{tag}_status.json")
+
     for fp in (dat_reach, dat_z3, dat_total):
         if os.path.exists(fp):
             os.remove(fp)
         with open(fp, "w", encoding="utf-8") as f:
-            f.write("# k | time(s) | mem(KB)\n")
+            # Compatibility: three numeric columns remain, but `time` is now
+            # explicitly WALL time and memory is per-process peak RSS.
+            f.write("# k | wall_time(s) | peak_rss(KB)\n")
+    for fp in (metrics_jsonl, status_json):
+        _safe_unlink(fp)
 
     time_bin = _default_time_bin()
     smtreach_exec = _ensure_abs_exec(args.smtreach)
@@ -314,8 +427,33 @@ def main() -> int:
         print(f"[{tag}] model={source_model_base} attack={attack} k=[{args.k_min}..{args.k}] step={args.k_step}")
 
     found_sat = False
+    sat_k: int | None = None
+    had_unknown = False
+    last_k: int | None = None
+    checked_bounds = 0
+
+    def finish(final_status: str, *, completed: bool, error: str | None = None) -> None:
+        _write_json(
+            status_json,
+            {
+                "completed": completed,
+                "status": final_status,
+                "error": error,
+                "engine": tag,
+                "model": source_model_base,
+                "attack": attack,
+                "k_min": int(args.k_min),
+                "k_max": int(args.k),
+                "k_step": int(args.k_step),
+                "last_k": last_k,
+                "sat_k": sat_k,
+                "checked_bounds": checked_bounds,
+                "had_unknown": had_unknown,
+            },
+        )
 
     for k in range(int(args.k_min), int(args.k) + 1, int(args.k_step)):
+        last_k = k
         expected_smt = os.path.join(out_dir, f"{run_base}-k{k}.smt")
         expected_out = os.path.join(out_dir, f"{run_base}-k{k}.out")
         expected_wit = os.path.join(out_dir, f"{run_base}-k{k}.wit")
@@ -330,16 +468,31 @@ def main() -> int:
         if not args.quiet:
             import shlex
             print(f"\n    CMD(smtreach): {shlex.join(cmd)}", flush=True)
-        rc, out, t_reach, m_reach = _run_timed(cmd, cwd=out_dir, time_bin=time_bin, log_path=reach_log, capture=True)
+
+        rc, out, wall_reach, cpu_reach, rss_reach = _run_timed(
+            cmd, cwd=out_dir, time_bin=time_bin, log_path=reach_log, capture=True
+        )
         if out:
             Path(reach_stdout).write_text(out, encoding="utf-8", errors="replace")
             if args.rm_reach_stdout and not args.keep_temp:
                 _safe_unlink(reach_stdout)
         if rc != 0:
+            err = out or f"smtreach failed with rc={rc}"
+            _append_jsonl(
+                metrics_jsonl,
+                {
+                    "k": k,
+                    "status": "encoder_error",
+                    "encoder_wall_s": wall_reach,
+                    "encoder_cpu_s": cpu_reach,
+                    "encoder_peak_rss_kb": rss_reach,
+                },
+            )
+            finish("error", completed=False, error=err[-4000:])
             if not args.quiet:
                 print(" ERROR")
-            sys.stderr.write(out or "")
-            return rc
+            sys.stderr.write(err)
+            return rc or 2
 
         if _looks_like_smt(out) and (not os.path.exists(expected_smt)):
             Path(expected_smt).write_text(out, encoding="utf-8")
@@ -349,52 +502,118 @@ def main() -> int:
                 os.replace(found, expected_smt)
 
         if not os.path.exists(expected_smt):
-            print(f"expected_smt: {expected_smt}")
             if k == 0:
                 if not args.quiet:
                     print(" no-smt (skip k=0)")
                 with open(dat_reach, "a", encoding="utf-8") as f:
-                    f.write(f"{k} {t_reach:.2f} {m_reach}\n")
+                    f.write(f"{k} {wall_reach:.6f} {rss_reach:.3f}\n")
                 with open(dat_z3, "a", encoding="utf-8") as f:
-                    f.write(f"{k} {0.0:.2f} {0.0}\n")
+                    f.write(f"{k} 0.000000 0.000\n")
                 with open(dat_total, "a", encoding="utf-8") as f:
-                    f.write(f"{k} {t_reach:.2f} {m_reach}\n")
+                    f.write(f"{k} {wall_reach:.6f} {rss_reach:.3f}\n")
+                _append_jsonl(
+                    metrics_jsonl,
+                    {
+                        "k": k,
+                        "status": "no_smt",
+                        "encoder_wall_s": wall_reach,
+                        "encoder_cpu_s": cpu_reach,
+                        "encoder_peak_rss_kb": rss_reach,
+                        "solver_wall_s": 0.0,
+                        "solver_cpu_s": 0.0,
+                        "solver_peak_rss_kb": 0.0,
+                        "total_wall_s": wall_reach,
+                        "total_cpu_s": cpu_reach,
+                        "peak_rss_kb": rss_reach,
+                        "smt_bytes": 0,
+                    },
+                )
                 continue
 
+            err = (
+                f"smtreach produced no SMT file for k={k}. "
+                f"Saved stdout to: {reach_stdout}"
+            )
+            finish("error", completed=False, error=err)
             if not args.quiet:
                 print(" ERROR")
-            sys.stderr.write(
-                f"ERROR: smtreach produced no SMT file for k={k}.\n"
-                f"Saved stdout to: {reach_stdout}\n"
-                "Tip: ensure backend prints SMT-LIB to stdout or writes *-k<k>.smt/.smt2.\n"
-            )
+            sys.stderr.write("ERROR: " + err + "\n")
             return 2
 
+        checked_bounds += 1
+        smt_bytes = os.path.getsize(expected_smt)
         if not args.quiet:
-            print(f" reach ok (t={t_reach:.2f}s, mem={m_reach:.0f}KB) → z3…", end="", flush=True)
+            print(
+                f" reach ok (wall={wall_reach:.2f}s, cpu={cpu_reach:.2f}s, "
+                f"rss={rss_reach:.0f}KB) → z3…",
+                end="",
+                flush=True,
+            )
 
         z3_log = os.path.join(out_dir, f"{run_base}-k{k}.z3.time")
-        rc2, out2, t_z3, m_z3 = _run_timed([z3_exec, "-smt2", "-model", expected_smt], cwd=out_dir, time_bin=time_bin, log_path=z3_log, capture=True)
+        rc2, out2, wall_z3, cpu_z3, rss_z3 = _run_timed(
+            [z3_exec, "-smt2", "-model", expected_smt],
+            cwd=out_dir,
+            time_bin=time_bin,
+            log_path=z3_log,
+            capture=True,
+        )
         Path(expected_out).write_text(out2, encoding="utf-8", errors="replace")
 
         status = _status_from_z3(out2)
         if not args.quiet:
-            print(f" {status} (t={t_z3:.2f}s, mem={m_z3:.0f}KB)")
+            print(
+                f" {status} (wall={wall_z3:.2f}s, cpu={cpu_z3:.2f}s, "
+                f"rss={rss_z3:.0f}KB)"
+            )
 
-        t_total = float(t_reach) + float(t_z3)
-        m_total = float(m_reach) + float(m_z3)
+        wall_total = float(wall_reach) + float(wall_z3)
+        cpu_total = float(cpu_reach) + float(cpu_z3)
+        # Encoder and solver are sequential processes. Summing their RSS peaks
+        # is physically meaningless; the case-level peak is their maximum.
+        rss_peak = max(float(rss_reach), float(rss_z3))
+
         with open(dat_reach, "a", encoding="utf-8") as f:
-            f.write(f"{k} {t_reach:.2f} {m_reach}\n")
+            f.write(f"{k} {wall_reach:.6f} {rss_reach:.3f}\n")
         with open(dat_z3, "a", encoding="utf-8") as f:
-            f.write(f"{k} {t_z3:.2f} {m_z3}\n")
+            f.write(f"{k} {wall_z3:.6f} {rss_z3:.3f}\n")
         with open(dat_total, "a", encoding="utf-8") as f:
-            f.write(f"{k} {t_total:.2f} {m_total}\n")
+            f.write(f"{k} {wall_total:.6f} {rss_peak:.3f}\n")
 
-        if rc2 != 0 and status == "unknown":
+        _append_jsonl(
+            metrics_jsonl,
+            {
+                "k": k,
+                "status": status,
+                "encoder_wall_s": wall_reach,
+                "encoder_cpu_s": cpu_reach,
+                "encoder_peak_rss_kb": rss_reach,
+                "solver_wall_s": wall_z3,
+                "solver_cpu_s": cpu_z3,
+                "solver_peak_rss_kb": rss_z3,
+                "total_wall_s": wall_total,
+                "total_cpu_s": cpu_total,
+                "peak_rss_kb": rss_peak,
+                "smt_bytes": smt_bytes,
+            },
+        )
+
+        if _solver_process_failed(rc2, out2):
+            err = f"solver exited with rc={rc2} without an explicit SMT status"
+            finish("error", completed=False, error=err)
             return rc2
 
-        if status == "unsat" and (args.rm_smt or not args.keep_temp):
-            _safe_unlink(expected_smt)
+        if status == "unknown":
+            had_unknown = True
+            if args.rm_smt or not args.keep_temp:
+                _safe_unlink(expected_smt)
+            continue
+
+        if status == "unsat":
+            if args.rm_smt or not args.keep_temp:
+                _safe_unlink(expected_smt)
+            continue
+
         if status == "sat":
             p = subprocess.run(
                 [sys.executable, gen_wit_exec, expected_out],
@@ -404,32 +623,35 @@ def main() -> int:
                 text=True,
             )
             Path(expected_wit).write_text(p.stdout, encoding="utf-8", errors="replace")
+            if p.returncode != 0:
+                err = f"witness generation failed with rc={p.returncode}: {p.stdout[-2000:]}"
+                finish("error", completed=False, error=err)
+                return p.returncode
             if not args.quiet:
                 print(f"  ✓ SAT at k={k}. Witness: {os.path.basename(expected_wit)}")
             if args.rm_smt or not args.keep_temp:
                 _safe_unlink(expected_smt)
             found_sat = True
-            if not args.keep_temp:
-                _cleanup_case_temp(
-                    out_dir=out_dir,
-                    run_base=run_base,
-                    local_model_base=local_model_base,
-                    local_efo_base=local_efo_base,
-                    keep_witness=True,
-                )
+            sat_k = k
             break
 
-    if not found_sat and not args.keep_temp:
+    final_status = "sat" if found_sat else ("unknown" if had_unknown else "unsat")
+    finish(final_status, completed=True)
+
+    if not args.keep_temp:
         _cleanup_case_temp(
             out_dir=out_dir,
             run_base=run_base,
             local_model_base=local_model_base,
             local_efo_base=local_efo_base,
-            keep_witness=False,
+            keep_witness=found_sat,
         )
 
-    if not args.quiet and not found_sat:
-        print(f"[{tag}] UNSAT up to k={args.k}.")
+    if not args.quiet:
+        if final_status == "unsat":
+            print(f"[{tag}] UNSAT up to k={args.k}.")
+        elif final_status == "unknown":
+            print(f"[{tag}] UNKNOWN encountered; cannot claim UNSAT up to k={args.k}.")
     return 0
 
 

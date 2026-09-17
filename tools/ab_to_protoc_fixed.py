@@ -344,7 +344,7 @@ def load_interpretations(path: str) -> List[Dict[str, Any]]:
     runs = obj.get("runs", [])
     if not isinstance(runs, list):
         raise ValueError("interpretations JSON must have a top-level 'runs' list")
-    return runs
+    return [r for r in runs if not (isinstance(r, dict) and r.get("enabled") is False)]
 
 
 def extract_ticket_aliases(overrides: List[Dict[str, Any]],
@@ -495,7 +495,14 @@ def main():
                 continue
             ov_sid = int(ov.get("sid", 1))
             ov_step = int(ov.get("step", 1))
-            ov_map[(ov_sid, ov_step)] = ov
+            ov_key = (ov_sid, ov_step)
+            if ov_key in ov_map:
+                raise ValueError(
+                    f"Conflicting overrides in run {rname!r}: "
+                    f"duplicate sid={ov_sid}, step={ov_step}. "
+                    "Each execution step must have at most one override."
+                )
+            ov_map[ov_key] = ov
 
         aliases = extract_ticket_aliases(overrides, sid, vars_to_inst)
 

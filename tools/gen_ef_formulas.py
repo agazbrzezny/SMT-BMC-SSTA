@@ -44,12 +44,25 @@ class AutomatonInfo:
     agent: Optional[str] = None
     term: Optional[str] = None
     loc_to_val: Dict[int, int] = None
+    success_loc: Optional[int] = None
+    failure_locs: Tuple[int, ...] = ()
 
     @property
-    def final_val(self) -> int:
+    def success_val(self) -> int:
+        """Valuation representing successful protocol completion.
+
+        In legacy automata the successful terminal location is the numerically
+        last one.  In SSTA automata, however, locations after post(rho_m) are
+        dedicated Fail(rho_i) diagnostics, so using max(location) is wrong.
+        The translator now emits explicit target metadata; a conservative
+        backward-compatible fallback is used for older generated NTA files.
+        """
         if not self.loc_to_val:
             raise ValueError(f"Automaton #{self.num} has no valuation map")
-        return self.loc_to_val[max(self.loc_to_val.keys())]
+        loc = self.success_loc if self.success_loc is not None else max(self.loc_to_val.keys())
+        if loc not in self.loc_to_val:
+            raise ValueError(f"Automaton #{self.num}: success location {loc} has no valuation")
+        return self.loc_to_val[loc]
 
     @property
     def known_val(self) -> int:
@@ -80,6 +93,11 @@ KNOW_COMMENT_RE = re.compile(
 STEP_MAP_RE = re.compile(r"->\s*(r\d+):sid=(\d+),step=", re.IGNORECASE)
 
 RUN_HDR_RE = re.compile(r"^\s*//\s*run\s+(r\d+)\s*(?:#\s*(.+))?\s*$", re.IGNORECASE)
+EXEC_TARGET_RE = re.compile(
+    r"^#\s*meta\s+exec_target\s+automaton=(\d+)\s+success_loc=(\d+)\s+failure_locs=([0-9,]*)\s*$",
+    re.IGNORECASE,
+)
+DELAY_MODEL_RE = re.compile(r"^#\s*meta\s+delay_model:\s*(legacy|intransit)\s*$", re.IGNORECASE)
 
 
 def parse_protoc_run_names(path: Path) -> Dict[str, str]:
@@ -97,10 +115,23 @@ def parse_protoc_run_names(path: Path) -> Dict[str, str]:
 def parse_nta(path: Path) -> Tuple[Dict[int, AutomatonInfo], Dict[str, List[int]]]:
     txt = path.read_text(encoding="utf-8", errors="ignore").splitlines()
 
-    # First pass: collect comment metadata by automaton number
+    # First pass: collect comment metadata by automaton number.
     comment_kind: Dict[int, Tuple[str, dict]] = {}
+    target_meta: Dict[int, Tuple[int, Tuple[int, ...]]] = {}
+    delay_model: Optional[str] = None
     for line in txt:
         s = line.strip()
+        dm = DELAY_MODEL_RE.match(s)
+        if dm:
+            delay_model = dm.group(1).lower()
+            continue
+        tm = EXEC_TARGET_RE.match(s)
+        if tm:
+            anum = int(tm.group(1))
+            success_loc = int(tm.group(2))
+            failures = tuple(int(x) for x in tm.group(3).split(",") if x)
+            target_meta[anum] = (success_loc, failures)
+            continue
         m = EXEC_COMMENT_RE.match(s)
         if m:
             num = int(m.group(1)); run_id = m.group(2)
@@ -152,9 +183,24 @@ def parse_nta(path: Path) -> Tuple[Dict[int, AutomatonInfo], Dict[str, List[int]
                     loc_to_val[int(vm.group(1))] = int(vm.group(2))
                 j += 1
 
+        success_loc: Optional[int] = None
+        failure_locs: Tuple[int, ...] = ()
+        if num in target_meta:
+            success_loc, failure_locs = target_meta[num]
+        elif kind == "exec" and delay_model == "intransit" and loc_to_val:
+            # Backward compatibility for SSTA files generated before explicit
+            # exec_target metadata was added.  The split-step layout is
+            # 0..2m for pre/transit/post plus 2m+1..3m for Fail(rho_i).
+            max_loc = max(loc_to_val.keys())
+            if max_loc > 0 and max_loc % 3 == 0:
+                m_steps = max_loc // 3
+                success_loc = 2 * m_steps
+                failure_locs = tuple(range(2 * m_steps + 1, 3 * m_steps + 1))
+
         info = AutomatonInfo(
             num=num, kind=kind, run_id=run_id, sid=sid,
-            agent=agent, term=term, loc_to_val=loc_to_val
+            agent=agent, term=term, loc_to_val=loc_to_val,
+            success_loc=success_loc, failure_locs=failure_locs,
         )
         autos[num] = info
         if kind == "exec" and run_id:
@@ -274,7 +320,7 @@ def main() -> None:
         # final valuation literals for this run
         final_vals: List[int] = []
         for anum in exec_autos:
-            final_vals.append(autos[anum].final_val)
+            final_vals.append(autos[anum].success_val)
 
         # unique preserving order
         seen = set()
